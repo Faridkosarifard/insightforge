@@ -89,7 +89,7 @@ def test_predict_errors(client: TestClient, iris_bytes: bytes) -> None:
     client.post(f"/train/{dataset_id}", params={"n_estimators": 20})
     bad = client.post(f"/predict/{dataset_id}", json=[{"not": "features"}])
     assert bad.status_code == 400
-    assert "Prediction failed" in bad.json()["detail"]
+    assert "Missing feature values" in bad.json()["detail"]
 
 
 def test_predict_rejects_too_many_rows(client: TestClient, iris_bytes: bytes) -> None:
@@ -170,3 +170,121 @@ def test_predict_missing_artifact_returns_404(client: TestClient, iris_bytes: by
     )
     assert response.status_code == 404
     assert "artifact" in response.json()["detail"].lower()
+
+
+IRIS_ROW = {"sepal_length": 5.1, "sepal_width": 3.5, "petal_length": 1.4, "petal_width": 0.2}
+
+
+def _train_iris(client: TestClient, iris_bytes: bytes) -> int:
+    dataset_id = upload_iris(client, iris_bytes)
+    trained = client.post(f"/train/{dataset_id}", params={"n_estimators": 20})
+    assert trained.status_code == 200, trained.text
+    assert trained.json()["rows_dropped_missing_target"] == 0
+    return dataset_id
+
+
+def test_train_drops_rows_with_missing_target(client: TestClient, iris_frame: pd.DataFrame) -> None:
+    frame = iris_frame.copy()
+    frame.loc[[3, 70], "species"] = None
+    dataset_id = upload_frame(client, frame, "iris_gaps", "species")
+    trained = client.post(f"/train/{dataset_id}", params={"n_estimators": 20})
+    assert trained.status_code == 200, trained.text
+    assert trained.json()["rows_dropped_missing_target"] == 2
+    predicted = client.post(f"/predict/{dataset_id}", json=[IRIS_ROW])
+    assert predicted.status_code == 200, predicted.text
+
+
+def test_train_with_too_few_labelled_rows_returns_400(client: TestClient) -> None:
+    frame = pd.DataFrame({"x": [1, 2, 3, 4, 5], "y": ["a", "b", None, None, None]})
+    dataset_id = upload_frame(client, frame, "sparse_labels", "y")
+    response = client.post(f"/train/{dataset_id}", params={"n_estimators": 20})
+    assert response.status_code == 400
+    assert "target" in response.json()["detail"]
+
+
+def test_train_and_predict_with_bool_feature(client: TestClient) -> None:
+    frame = pd.DataFrame(
+        {
+            "x": list(range(12)),
+            "flag": [i % 3 == 0 for i in range(12)],
+            "y": ["a" if i % 2 == 0 else "b" for i in range(12)],
+        }
+    )
+    dataset_id = upload_frame(client, frame, "with_bool", "y")
+    trained = client.post(f"/train/{dataset_id}", params={"n_estimators": 20})
+    assert trained.status_code == 200, trained.text
+    predicted = client.post(f"/predict/{dataset_id}", json=[{"x": 3, "flag": True}, {"x": 4, "flag": False}])
+    assert predicted.status_code == 200, predicted.text
+    assert len(predicted.json()["predictions"]) == 2
+
+
+def test_train_with_bool_feature_containing_gaps(client: TestClient) -> None:
+    flags = ["True", "False", "", "True", "False", "True", "", "False", "True", "False"]
+    csv = "x,flag,y\n" + "\n".join(f"{i},{flag},{'a' if i % 2 else 'b'}" for i, flag in enumerate(flags))
+    response = client.post(
+        "/datasets",
+        params={"name": "bool_gaps", "target": "y"},
+        files={"file": ("bool_gaps.csv", csv.encode(), "text/csv")},
+    )
+    assert response.status_code == 200, response.text
+    dataset_id = response.json()["id"]
+    trained = client.post(f"/train/{dataset_id}", params={"n_estimators": 20})
+    assert trained.status_code == 200, trained.text
+    predicted = client.post(f"/predict/{dataset_id}", json=[{"x": 1, "flag": True}])
+    assert predicted.status_code == 200, predicted.text
+
+
+def test_date_like_text_column_is_treated_as_category(client: TestClient) -> None:
+    frame = pd.DataFrame(
+        {
+            "when": [f"2026-01-{day:02d}" for day in range(1, 13)],
+            "x": list(range(12)),
+            "y": ["a" if i % 2 == 0 else "b" for i in range(12)],
+        }
+    )
+    dataset_id = upload_frame(client, frame, "dates_as_text", "y")
+    trained = client.post(f"/train/{dataset_id}", params={"n_estimators": 20})
+    assert trained.status_code == 200, trained.text
+
+
+def test_predict_reports_rows_with_absent_features(client: TestClient, iris_bytes: bytes) -> None:
+    dataset_id = _train_iris(client, iris_bytes)
+    rows = [IRIS_ROW, {"sepal_length": 6.0}, IRIS_ROW]
+    response = client.post(f"/predict/{dataset_id}", json=rows)
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert "1 of 3 rows" in detail
+    assert "row 1: sepal_width, petal_length, petal_width" in detail
+    assert "row 0" not in detail
+
+
+def test_predict_rejects_null_values(client: TestClient, iris_bytes: bytes) -> None:
+    dataset_id = _train_iris(client, iris_bytes)
+    response = client.post(f"/predict/{dataset_id}", json=[IRIS_ROW, {**IRIS_ROW, "petal_width": None}])
+    assert response.status_code == 400
+    assert "row 1: petal_width" in response.json()["detail"]
+
+
+def test_predict_rejects_nan_literal(client: TestClient, iris_bytes: bytes) -> None:
+    dataset_id = _train_iris(client, iris_bytes)
+    body = '[{"sepal_length": NaN, "sepal_width": 3.5, "petal_length": 1.4, "petal_width": 0.2}]'
+    response = client.post(f"/predict/{dataset_id}", content=body, headers={"Content-Type": "application/json"})
+    assert response.status_code == 400
+    assert "row 0: sepal_length" in response.json()["detail"]
+
+
+def test_predict_report_is_truncated_for_many_rows(client: TestClient, iris_bytes: bytes) -> None:
+    dataset_id = _train_iris(client, iris_bytes)
+    response = client.post(f"/predict/{dataset_id}", json=[{"sepal_length": 1.0}] * 25)
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert "25 of 25 rows" in detail
+    assert "and 15 more rows" in detail
+
+
+def test_predict_ignores_extra_columns_and_reordered_keys(client: TestClient, iris_bytes: bytes) -> None:
+    dataset_id = _train_iris(client, iris_bytes)
+    row = dict(reversed(list(IRIS_ROW.items())))
+    row["species"] = "setosa"
+    response = client.post(f"/predict/{dataset_id}", json=[row])
+    assert response.status_code == 200, response.text

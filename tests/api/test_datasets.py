@@ -74,7 +74,7 @@ def test_reject_oversized_upload(client: TestClient) -> None:
     # settings fixture caps uploads at 2 MB
     huge = b"a,b\n" + b"1,2\n" * (2 * 1024 * 1024)
     response = _upload(client, huge, filename="huge.csv", target=None)
-    assert response.status_code == 400
+    assert response.status_code == 413
     assert "upload limit" in response.json()["detail"]
 
 

@@ -19,7 +19,7 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
 
 MIN_TRAIN_ROWS = 4
 CLASSIFICATION_CARDINALITY = 10
@@ -38,6 +38,34 @@ def infer_task_type(y: pd.Series) -> str:
     if y.dtype.kind in "ifu" and y.nunique(dropna=True) > CLASSIFICATION_CARDINALITY:
         return "regression"
     return "classification"
+
+
+def _is_bool_column(column: pd.Series) -> bool:
+    """Return True for bool columns, including bool columns that contain missing values."""
+    if pd.api.types.is_bool_dtype(column):
+        return True
+    if column.dtype != object:
+        return False
+    present = column.dropna()
+    return not present.empty and bool(present.map(lambda value: isinstance(value, bool | np.bool_)).all())
+
+
+def normalize_features(frame: pd.DataFrame) -> pd.DataFrame:
+    """Turn bool columns into 0/1 floats so that they follow the numeric branch.
+
+    This is the first step of the saved pipeline, so training and prediction
+    treat boolean values identically. Missing values stay missing.
+    """
+    out = frame.copy()
+    for name in frame.columns:
+        column = frame[name]
+        if _is_bool_column(column):
+            out[name] = column.astype(object).map({True: 1.0, False: 0.0}).astype("float64")
+    return out
+
+
+def _unsupported_columns(features: pd.DataFrame) -> list[str]:
+    return [str(name) for name in features.columns if features[name].dtype.kind in "mM"]
 
 
 def train_baseline(
@@ -64,9 +92,29 @@ def train_baseline(
         raise TrainingError("Target column is entirely missing")
     if features.shape[1] == 0:
         raise TrainingError("Dataset must contain at least one feature column besides the target")
+    unsupported = _unsupported_columns(features)
+    if unsupported:
+        raise TrainingError(
+            "Datetime and timedelta feature columns are not supported: "
+            + ", ".join(repr(name) for name in unsupported)
+            + ". Drop them or encode them as numbers."
+        )
+
+    # A row without a label cannot be used for fitting or scoring, so it is dropped.
+    labelled = labels.notna()
+    dropped = int((~labelled).sum())
+    if dropped:
+        features = features.loc[labelled]
+        labels = labels.loc[labelled]
+        if len(labels) < MIN_TRAIN_ROWS:
+            raise TrainingError(
+                f"Need at least {MIN_TRAIN_ROWS} rows with a target value to train a baseline model, "
+                f"got {len(labels)} ({dropped} rows have a missing target)"
+            )
 
     task = infer_task_type(labels)
-    numeric_cols = features.select_dtypes(include="number").columns.tolist()
+    # Column roles are decided on the normalized frame, which is what the preprocessor will see.
+    numeric_cols = normalize_features(features).select_dtypes(include="number").columns.tolist()
     categorical_cols = [column for column in features.columns if column not in numeric_cols]
 
     preprocessor = ColumnTransformer(
@@ -101,7 +149,13 @@ def train_baseline(
         estimator = RandomForestRegressor(n_estimators=n_estimators, random_state=random_state)
         estimator_name = "RandomForestRegressor"
 
-    pipeline = Pipeline([("prep", preprocessor), ("model", estimator)])
+    pipeline = Pipeline(
+        [
+            ("normalize", FunctionTransformer(normalize_features)),
+            ("prep", preprocessor),
+            ("model", estimator),
+        ]
+    )
 
     stratify = labels if task == "classification" else None
     try:
@@ -142,6 +196,7 @@ def train_baseline(
         "estimator": estimator_name,
         "metrics": metrics,
         "model": pipeline,
+        "rows_dropped_missing_target": dropped,
     }
 
 

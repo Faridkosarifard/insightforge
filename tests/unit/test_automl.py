@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -9,6 +10,7 @@ from insightforge.services.automl import (
     MIN_TRAIN_ROWS,
     TrainingError,
     infer_task_type,
+    normalize_features,
     train_baseline,
 )
 
@@ -97,3 +99,69 @@ def test_stratify_fallback_on_rare_class() -> None:
     )
     result = train_baseline(frame, "y", n_estimators=10)
     assert result["task_type"] == "classification"
+
+
+def test_train_drops_rows_with_missing_target(iris_frame: pd.DataFrame) -> None:
+    frame = iris_frame.copy()
+    frame.loc[[0, 60, 120], "species"] = None
+    result = train_baseline(frame, "species", n_estimators=10)
+    assert result["rows_dropped_missing_target"] == 3
+    clean = train_baseline(iris_frame, "species", n_estimators=10)
+    assert clean["rows_dropped_missing_target"] == 0
+
+
+def test_train_missing_target_in_regression(regression_frame: pd.DataFrame) -> None:
+    frame = regression_frame.copy()
+    frame.loc[[1, 5], "y"] = np.nan
+    result = train_baseline(frame, "y", n_estimators=10)
+    assert result["task_type"] == "regression"
+    assert result["rows_dropped_missing_target"] == 2
+
+
+def test_train_rejects_when_too_few_labelled_rows_remain() -> None:
+    frame = pd.DataFrame({"x": [1, 2, 3, 4, 5, 6], "y": ["a", "b", "a", None, None, None]})
+    with pytest.raises(TrainingError, match="3 rows have a missing target"):
+        train_baseline(frame, "y")
+
+
+def test_train_with_bool_features() -> None:
+    frame = pd.DataFrame(
+        {
+            "flag": [True, False, True, False, True, False, True, False],
+            "maybe": pd.Series([True, None, False, True, None, False, True, False], dtype=object),
+            "nullable": pd.array([True, False, None, True, False, True, False, True], dtype="boolean"),
+            "y": ["a", "b", "a", "b", "a", "b", "a", "b"],
+        }
+    )
+    result = train_baseline(frame, "y", n_estimators=10)
+    predictions = result["model"].predict(frame.drop(columns=["y"]).head(2).fillna(True))
+    assert len(predictions) == 2
+
+
+@pytest.mark.parametrize("kind", ["datetime", "timedelta"])
+def test_train_rejects_datetime_and_timedelta_features(kind: str) -> None:
+    values = pd.date_range("2026-01-01", periods=8, freq="D")
+    column = values if kind == "datetime" else values - values[0]
+    frame = pd.DataFrame({"when": column, "x": range(8), "y": ["a", "b"] * 4})
+    with pytest.raises(TrainingError, match="'when'"):
+        train_baseline(frame, "y")
+
+
+def test_normalize_features_converts_only_bool_columns() -> None:
+    frame = pd.DataFrame(
+        {
+            "flag": [True, False, True],
+            "gappy": pd.Series([True, None, False], dtype=object),
+            "number": [1, 2, 3],
+            "text": ["a", "b", "c"],
+            "empty": pd.Series([None, None, None], dtype=object),
+        }
+    )
+    out = normalize_features(frame)
+    assert out["flag"].tolist() == [1.0, 0.0, 1.0]
+    assert out["gappy"].isna().tolist() == [False, True, False]
+    assert out["gappy"].dropna().tolist() == [1.0, 0.0]
+    assert out["number"].tolist() == [1, 2, 3]
+    assert out["text"].tolist() == ["a", "b", "c"]
+    assert out["empty"].isna().all()
+    assert frame["flag"].dtype == bool
