@@ -6,6 +6,9 @@ All notable changes to this project are documented in this file.
 Unreleased
 ----------
 
+0.1.1 (2026-12-08)
+------------------
+
 * ``POST /train/{id}`` drops rows whose target is missing instead of failing
   with ``500``, and reports the count as ``rows_dropped_missing_target``. If
   fewer than four labelled rows remain, it returns ``400``.
