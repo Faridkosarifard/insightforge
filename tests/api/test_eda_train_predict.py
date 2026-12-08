@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import ClassVar
 
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
 
@@ -288,3 +290,75 @@ def test_predict_ignores_extra_columns_and_reordered_keys(client: TestClient, ir
     row["species"] = "setosa"
     response = client.post(f"/predict/{dataset_id}", json=[row])
     assert response.status_code == 200, response.text
+
+
+def _artifact_path(app, dataset_id: int) -> Path:
+    from insightforge.models import Model
+
+    session = app.state.session_factory()
+    try:
+        row = session.query(Model).filter_by(dataset_id=dataset_id).order_by(Model.id.desc()).first()
+        assert row is not None
+        return Path(row.artifact_path)
+    finally:
+        session.close()
+
+
+class _ModelWithoutFeatureNames:
+    def predict(self, features: pd.DataFrame) -> list[str]:
+        return ["setosa"] * len(features)
+
+
+class _ModelWithEmptyFeatureNames:
+    feature_names_in_: ClassVar[list[str]] = []
+
+    def predict(self, features: pd.DataFrame) -> list[str]:
+        return ["setosa"] * len(features)
+
+
+@pytest.mark.parametrize("replacement", [_ModelWithoutFeatureNames, _ModelWithEmptyFeatureNames])
+def test_predict_fails_closed_when_model_has_no_feature_names(
+    client: TestClient, iris_bytes: bytes, app, replacement: type
+) -> None:
+    import joblib
+
+    dataset_id = _train_iris(client, iris_bytes)
+    joblib.dump(replacement(), _artifact_path(app, dataset_id))
+    response = client.post(f"/predict/{dataset_id}", json=[IRIS_ROW])
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Stored model has no feature names"
+
+
+BOOL_FRAME = pd.DataFrame(
+    {
+        "x": list(range(12)),
+        "flag": [i % 3 == 0 for i in range(12)],
+        "group": ["a", "b"] * 6,
+        "y": ["p" if i % 2 == 0 else "q" for i in range(12)],
+    }
+)
+
+
+def test_predict_accepts_bool_strings_for_bool_feature(client: TestClient) -> None:
+    dataset_id = upload_frame(client, BOOL_FRAME, "bool_strings", "y")
+    assert client.post(f"/train/{dataset_id}", params={"n_estimators": 20}).status_code == 200
+
+    expected = client.post(f"/predict/{dataset_id}", json=[{"x": 3, "flag": True, "group": "a"}]).json()["predictions"]
+    for text in ["true", "TRUE", " True "]:
+        response = client.post(f"/predict/{dataset_id}", json=[{"x": 3, "flag": text, "group": "a"}])
+        assert response.status_code == 200, response.text
+        assert response.json()["predictions"] == expected
+
+    expected_false = client.post(f"/predict/{dataset_id}", json=[{"x": 4, "flag": False, "group": "a"}]).json()
+    response = client.post(f"/predict/{dataset_id}", json=[{"x": 4, "flag": "false", "group": "a"}])
+    assert response.status_code == 200, response.text
+    assert response.json()["predictions"] == expected_false["predictions"]
+
+
+def test_predict_bool_strings_are_not_accepted_for_numeric_or_text_features(client: TestClient) -> None:
+    dataset_id = upload_frame(client, BOOL_FRAME, "bool_strings_other", "y")
+    assert client.post(f"/train/{dataset_id}", params={"n_estimators": 20}).status_code == 200
+    numeric = client.post(f"/predict/{dataset_id}", json=[{"x": "true", "flag": True, "group": "a"}])
+    assert numeric.status_code == 400
+    text = client.post(f"/predict/{dataset_id}", json=[{"x": 3, "flag": "yes", "group": "a"}])
+    assert text.status_code == 400

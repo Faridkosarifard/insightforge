@@ -38,7 +38,9 @@ running. All routes below are relative to the API base URL (default
     the most recently trained model for that dataset. Returns
     ``{"predictions": [...]}``. Every row must contain every feature the model
     was trained on. A key that is absent or ``null`` returns ``400`` with the
-    affected rows (counted from 0) and columns. Extra keys are ignored.
+    affected rows (counted from 0) and columns. Extra keys are ignored. A
+    boolean feature can be sent as a JSON boolean or as the string ``"true"``
+    or ``"false"`` in any letter case.
 
 Errors use FastAPI's standard ``{"detail": "..."}`` body. Status codes:
 
@@ -61,4 +63,6 @@ Errors use FastAPI's standard ``{"detail": "..."}`` body. Status codes:
     not a list of objects.
 
 ``500``
-    An unexpected server error, such as a database failure.
+    An unexpected server error, such as a database failure, or a stored model
+    that has no feature names, so ``/predict/{dataset_id}`` cannot check the
+    columns of the request.

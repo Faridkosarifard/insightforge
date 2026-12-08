@@ -121,13 +121,13 @@ Stop with `docker compose down -v` (this also deletes the database volume).
 | `404` | Unknown dataset, no trained model for the dataset, or a stored file that is missing on disk. |
 | `413` | The uploaded file is larger than `MAX_UPLOAD_MB`. |
 | `422` | The request itself is malformed, for example a missing `name`, `n_estimators` outside 10 to 1000, or a prediction body that is not a list of objects. FastAPI generates this response. |
-| `500` | An unexpected server error, such as a database failure. Problems with the data itself are reported as `400`. |
+| `500` | An unexpected server error, such as a database failure, or a stored model that has no feature names, so `/predict/{id}` cannot check the columns of the request. Problems with the data itself are reported as `400`. |
 
 Training and prediction handle gaps in the data as follows:
 
 - **Training** drops rows whose target is missing and reports how many in `rows_dropped_missing_target`. If fewer than four labelled rows remain, it returns `400`. Missing values in feature columns are imputed (median for numbers, most frequent value for everything else).
 - **Boolean features** are used as 0/1 numbers. Datetime and timedelta feature columns are rejected with `400`. Date-like text in a CSV is read as text and treated as a category.
-- **Prediction** requires every feature the model was trained on in every row. A key that is absent or `null` returns `400`, and the message lists the affected rows (counting from 0) and columns. Extra keys are ignored. Gaps are rejected here rather than imputed because a prediction should not silently rest on a guessed value.
+- **Prediction** requires every feature the model was trained on in every row. A key that is absent or `null` returns `400`, and the message lists the affected rows (counting from 0) and columns. Extra keys are ignored. Gaps are rejected here rather than imputed because a prediction should not silently rest on a guessed value. A boolean feature can be sent as a JSON boolean or as the string `"true"` or `"false"` in any letter case.
 
 The full description, including request shapes, is in [docs/api.rst](docs/api.rst) and in the live OpenAPI docs at `/docs`.
 

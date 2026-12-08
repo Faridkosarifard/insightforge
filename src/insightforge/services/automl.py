@@ -50,18 +50,82 @@ def _is_bool_column(column: pd.Series) -> bool:
     return not present.empty and bool(present.map(lambda value: isinstance(value, bool | np.bool_)).all())
 
 
-def normalize_features(frame: pd.DataFrame) -> pd.DataFrame:
-    """Turn bool columns into 0/1 floats so that they follow the numeric branch.
+_BOOL_STRINGS = {"true": True, "false": False}
 
-    This is the first step of the saved pipeline, so training and prediction
-    treat boolean values identically. Missing values stay missing.
+
+def _bool_to_number(value: Any, *, allow_strings: bool) -> Any:
+    """Map a boolean (or, at prediction time, a "true"/"false" string) to 1.0/0.0.
+
+    Missing values stay missing. Any other value is returned unchanged.
+    """
+    if isinstance(value, bool | np.bool_):
+        return float(value)
+    if allow_strings and isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in _BOOL_STRINGS:
+            return float(_BOOL_STRINGS[lowered])
+    return value
+
+
+def _convert_bool_columns(frame: pd.DataFrame, bool_columns: list[str]) -> pd.DataFrame:
+    """Return a copy of ``frame`` with the given boolean columns turned into 0/1 floats.
+
+    The remembered ``bool_columns`` are the columns that were boolean during
+    training. For those columns, "true"/"false" strings (any letter case, surrounding
+    whitespace ignored) are converted as well. Boolean columns that are not
+    remembered are still converted when their dtype shows it. Missing values stay
+    missing. Other values are left unchanged.
     """
     out = frame.copy()
     for name in frame.columns:
         column = frame[name]
-        if _is_bool_column(column):
-            out[name] = column.astype(object).map({True: 1.0, False: 0.0}).astype("float64")
+        remembered = str(name) in bool_columns
+        if not (remembered or _is_bool_column(column)):
+            continue
+        converted = [_bool_to_number(value, allow_strings=remembered) for value in column.astype(object).tolist()]
+        if all(isinstance(value, float) or _is_missing_scalar(value) for value in converted):
+            out[name] = pd.Series(
+                [np.nan if _is_missing_scalar(value) else value for value in converted],
+                index=column.index,
+                dtype="float64",
+            )
+        else:
+            out[name] = pd.Series(converted, index=column.index, dtype=object)
     return out
+
+
+def _is_missing_scalar(value: Any) -> bool:
+    if value is None or value is pd.NA or value is pd.NaT:
+        return True
+    return isinstance(value, float | np.floating) and bool(np.isnan(value))
+
+
+class BooleanNormalizer(FunctionTransformer):  # type: ignore[misc]
+    """Pipeline step that turns boolean feature columns into 0/1 floats.
+
+    It subclasses FunctionTransformer so that scikit-learn records
+    ``feature_names_in_`` for the pipeline. The columns that were boolean during
+    training are stored in ``bool_columns_`` and saved with the model, so that a
+    prediction request that sends booleans as the strings "true" and "false"
+    (in any letter case) is converted the same way as the training data.
+    """
+
+    def fit(self, x: pd.DataFrame, y: Any = None) -> BooleanNormalizer:
+        super().fit(x, y)
+        self.bool_columns_: list[str] = [str(name) for name in x.columns if _is_bool_column(x[name])]
+        return self
+
+    def transform(self, x: pd.DataFrame) -> pd.DataFrame:
+        super().transform(x)
+        columns = getattr(self, "bool_columns_", None)
+        if columns is None:
+            columns = [str(name) for name in x.columns if _is_bool_column(x[name])]
+        return _convert_bool_columns(x, columns)
+
+
+def normalize_features(frame: pd.DataFrame) -> pd.DataFrame:
+    """Apply the boolean normalization fitted on ``frame`` itself (used to decide column roles)."""
+    return BooleanNormalizer().fit(frame).transform(frame)
 
 
 def _unsupported_columns(features: pd.DataFrame) -> list[str]:
@@ -151,7 +215,7 @@ def train_baseline(
 
     pipeline = Pipeline(
         [
-            ("normalize", FunctionTransformer(normalize_features)),
+            ("normalize", BooleanNormalizer()),
             ("prep", preprocessor),
             ("model", estimator),
         ]

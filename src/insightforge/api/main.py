@@ -285,7 +285,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Model artifact is missing on disk") from exc
         # Training imputes gaps in the historical data, but a prediction should never be
         # silently based on an imputed value, so absent and null values are rejected.
-        required = [str(name) for name in getattr(fitted, "feature_names_in_", [])]
+        # Fail closed: without the feature names the per-row check below would be skipped.
+        names = getattr(fitted, "feature_names_in_", None)
+        required = [] if names is None else [str(name) for name in names]
+        if not required:
+            logger.error("Model for dataset %s has no feature names", dataset_id)
+            raise HTTPException(status_code=500, detail="Stored model has no feature names")
         incomplete = _find_incomplete_rows(rows, required)
         if incomplete:
             raise HTTPException(

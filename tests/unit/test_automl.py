@@ -165,3 +165,24 @@ def test_normalize_features_converts_only_bool_columns() -> None:
     assert out["text"].tolist() == ["a", "b", "c"]
     assert out["empty"].isna().all()
     assert frame["flag"].dtype == bool
+
+
+def test_trained_model_exposes_feature_names(iris_frame: pd.DataFrame) -> None:
+    model = train_baseline(iris_frame, "species", n_estimators=10)["model"]
+    names = list(model.feature_names_in_)
+    assert names == ["sepal_length", "sepal_width", "petal_length", "petal_width"]
+
+
+def test_bool_columns_are_remembered_by_saved_pipeline() -> None:
+    frame = pd.DataFrame(
+        {
+            "x": list(range(8)),
+            "flag": [True, False] * 4,
+            "y": ["a", "b"] * 4,
+        }
+    )
+    model = train_baseline(frame, "y", n_estimators=10)["model"]
+    assert model.named_steps["normalize"].bool_columns_ == ["flag"]
+    as_bool = model.predict(pd.DataFrame([{"x": 1, "flag": True}]))
+    as_text = model.predict(pd.DataFrame([{"x": 1, "flag": "TRUE"}]))
+    assert as_bool.tolist() == as_text.tolist()

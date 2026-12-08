@@ -20,6 +20,12 @@ Unreleased
   and describe the Compose Postgres defaults (``insight`` / ``insight``) as
   local development values. Compose now publishes the Postgres port on
   ``127.0.0.1`` only.
+* ``POST /predict/{id}`` returns ``500`` with ``Stored model has no feature
+  names`` when the saved model does not record its feature names, instead of
+  skipping the per-row column check.
+* ``POST /predict/{id}`` accepts the strings ``"true"`` and ``"false"`` (any
+  letter case) for a feature that was boolean during training. Previously such
+  a value failed with a ``400`` carrying the message of the imputer.
 * The 0.1.0 entry below now includes the work that was listed as unreleased
   when the tag was created, and carries the tag date.
 
