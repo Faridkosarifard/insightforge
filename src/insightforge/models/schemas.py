@@ -33,6 +33,9 @@ class TrainResultOut(BaseModel):
     estimator: str
     metrics: dict[str, Any]
     artifact_path: str
+    rows_dropped_missing_target: int = Field(
+        default=0, description="Rows left out of training because the target value was missing"
+    )
 
 
 class PredictOut(BaseModel):

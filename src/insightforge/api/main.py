@@ -34,6 +34,33 @@ from insightforge.services.automl import TrainingError
 logger = logging.getLogger(__name__)
 
 MAX_PREDICT_ROWS = 10_000
+MAX_REPORTED_ROWS = 10
+
+
+def _is_missing(value: Any) -> bool:
+    if value is None:
+        return True
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _find_incomplete_rows(rows: list[dict[str, Any]], required: list[str]) -> dict[int, list[str]]:
+    """Map row index to the required columns that are absent or null in that row."""
+    incomplete: dict[int, list[str]] = {}
+    for index, row in enumerate(rows):
+        gaps = [name for name in required if name not in row or _is_missing(row[name])]
+        if gaps:
+            incomplete[index] = gaps
+    return incomplete
+
+
+def _describe_incomplete_rows(incomplete: dict[int, list[str]]) -> str:
+    shown = [f"row {index}: {', '.join(gaps)}" for index, gaps in list(incomplete.items())[:MAX_REPORTED_ROWS]]
+    hidden = len(incomplete) - len(shown)
+    suffix = f"; and {hidden} more rows" if hidden > 0 else ""
+    return "; ".join(shown) + suffix
 
 
 def _to_python(value: Any) -> Any:
@@ -133,7 +160,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         limit = settings.max_upload_mb * 1024 * 1024
         if size > limit:
             raise HTTPException(
-                status_code=400,
+                status_code=413,
                 detail=f"File exceeds the {settings.max_upload_mb} MB upload limit",
             )
         if size == 0:
@@ -233,6 +260,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "estimator": model_row.estimator,
             "metrics": model_row.metrics_json,
             "artifact_path": model_row.artifact_path,
+            "rows_dropped_missing_target": result["rows_dropped_missing_target"],
         }
 
     @application.post("/predict/{dataset_id}", response_model=PredictOut, tags=["predict"])
@@ -255,6 +283,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             fitted = registry.load_model(model_row.artifact_path)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Model artifact is missing on disk") from exc
+        # Training imputes gaps in the historical data, but a prediction should never be
+        # silently based on an imputed value, so absent and null values are rejected.
+        # Fail closed: without the feature names the per-row check below would be skipped.
+        names = getattr(fitted, "feature_names_in_", None)
+        required = [] if names is None else [str(name) for name in names]
+        if not required:
+            logger.error("Model for dataset %s has no feature names", dataset_id)
+            raise HTTPException(status_code=500, detail="Stored model has no feature names")
+        incomplete = _find_incomplete_rows(rows, required)
+        if incomplete:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Missing feature values ({len(incomplete)} of {len(rows)} rows): "
+                + _describe_incomplete_rows(incomplete),
+            )
         features = pd.DataFrame(rows)
         try:
             predictions = fitted.predict(features)
